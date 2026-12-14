@@ -1,44 +1,110 @@
-# Trade & P&L Reconciliation: backtest vs. exchange
+# 🔍 Trade & P&L Reconciliation: backtest vs. exchange
 
-A backtest says a strategy made money. The exchange statement says something else.
-This tool finds out **which orders** differ, **why** (missing order, partial fill,
-slippage, fee tier), and **how much each cause costs**.
+![tests](https://github.com/Gororczka-poroczka/pnl-reconciliation/actions/workflows/tests.yml/badge.svg)
+![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)
+![pandas](https://img.shields.io/badge/pandas-150458?logo=pandas&logoColor=white)
+![Excel report](https://img.shields.io/badge/output-Excel%20report-217346?logo=microsoftexcel&logoColor=white)
+
+> A backtest says a strategy made money. The exchange statement says something else.
+> This tool finds **which orders** are different, **why**, and **how much each reason costs**.
 
 I built it while running automated strategies live: simulated and real results
-were different, and I needed to know if the reason was the strategy or the
-execution.
+were different, and I needed to know if the reason was the strategy or the execution.
 
-## What it does
+---
 
-1. Collapses the exchange's partial fills into one row per order (volume-weighted average price, total qty and fee).
-2. Matches simulated orders to real ones on `order_id` with a full outer join, so nothing is dropped.
-3. Gives every order exactly one status:
+## 📊 Results at a glance
 
-| Status | Meaning |
-|---|---|
-| `MATCHED` | Qty equal, slippage and fee within tolerance |
-| `MISSING_ON_EXCHANGE` | Backtest traded, exchange has nothing (rejected or never sent) |
-| `UNEXPECTED_FILL` | Exchange has a fill the strategy never placed (manual trade, duplicate bot) |
-| `PARTIAL_FILL` | Filled quantity ≠ intended quantity |
-| `HIGH_SLIPPAGE` | Average price worse than simulated by more than N bps |
-| `FEE_MISMATCH` | Fee differs from the expected rate (wrong fee tier, BNB discount off, etc.) |
+<table>
+<tr>
+<td align="center"><b>403</b><br>orders checked</td>
+<td align="center"><b>46</b><br>problems found</td>
+<td align="center"><b>5 / 5</b><br>problem types caught</td>
+<td align="center"><b>0.00</b><br>unexplained difference</td>
+</tr>
+</table>
 
-4. **Attributes the cash difference exactly** (it adds up to the cent, and a test checks this):
+![Problems found](images/status_counts.png)
 
+---
+
+## ⚙️ How it works
+
+```mermaid
+flowchart LR
+    A[📄 Backtest orders<br>simulated_trades.csv] --> C{Match on<br>order_id}
+    B[🏦 Exchange fills<br>exchange_fills.csv] --> P[Combine partial fills<br>VWAP price, total qty, fees] --> C
+    C --> D[Give every order<br>one status]
+    D --> E[Split the money difference<br>slippage + quantity + fees]
+    E --> F[📗 Excel report<br>Summary · Exceptions · Positions]
 ```
-total_diff   = price_effect + qty_effect + fee_effect
-price_effect = -sign · real_qty · (real_price − sim_price)     # slippage
-qty_effect   = -sign · (real_qty − sim_qty) · sim_price        # missing / partial fills
-fee_effect   = −(real_fee − sim_fee)
-sign = +1 BUY, −1 SELL
+
+### Every order gets exactly one status
+
+| Status | What happened | Typical reason |
+|---|---|---|
+| ✅ `MATCHED` | Same quantity, small slippage, correct fee | Normal trade |
+| ❌ `MISSING_ON_EXCHANGE` | Backtest traded, exchange has nothing | Order rejected or never sent |
+| ⚠️ `UNEXPECTED_FILL` | Exchange has a trade the strategy never placed | Manual trade, second bot running |
+| ⚠️ `PARTIAL_FILL` | Filled quantity ≠ planned quantity | Not enough liquidity |
+| 🔴 `HIGH_SLIPPAGE` | Real price much worse than simulated | Market moved, thin order book |
+| 🔴 `FEE_MISMATCH` | Fee differs from expected rate | Wrong fee tier, discount switched off |
+
+---
+
+## 💸 Where the money went
+
+The difference between "real" and "simulated" cash for every order is split into three parts.
+The three parts **always add up exactly** to the total (a test checks this):
+
+| Part | Formula | Meaning |
+|---|---|---|
+| **Price effect** | `-sign × real_qty × (real_price − sim_price)` | slippage |
+| **Quantity effect** | `-sign × (real_qty − sim_qty) × sim_price` | missing or partial fills |
+| **Fee effect** | `−(real_fee − sim_fee)` | fee differences |
+
+`sign` = +1 for BUY, −1 for SELL (buying spends cash).
+
+![Cash difference by problem type](images/pnl_by_status.png)
+
+**How to read it:**
+- 🟥 **Partial fills** and **unexpected fills** make the biggest cash differences. They are *quantity* problems,
+  so they also appear as **position breaks** (the bot thinks it holds X, but really holds Y).
+  These go to an operations follow-up first.
+- 🟦 **Missing orders** look like a "gain" in cash, but only because the money was never spent.
+  The position the strategy expected simply does not exist.
+
+### The hidden cost of execution
+
+![Execution cost](images/execution_cost.png)
+
+Even orders without big problems lose money on **slippage**: the backtest assumed it could
+trade at the exact price, and the real market did not allow that. Over one month this was
+**−417 USDT**, which is a realistic cost that should be added to the backtest.
+
+### Slippage: normal vs. too high
+
+![Slippage per order](images/slippage.png)
+
+Most orders are within a few basis points. The **15 red orders** are clear outliers,
+and this is the list to check first.
+
+---
+
+## 🚀 Run it
+
+```bash
+pip install -r requirements.txt
+python generate_data.py     # sample data with known problems -> data/
+python main.py              # console summary + reconciliation_report.xlsx
+python make_charts.py       # charts -> images/
+python -m pytest -q         # 9 tests
 ```
 
-5. Shows **position breaks** per symbol: the inventory the strategy *thinks* it has vs. what it really holds.
-6. Writes an Excel report with four sheets: Summary, Exceptions, Position breaks, All orders.
+Options: `--slippage-bps 10` (limit for slippage), `--fee-tolerance 0.05` (5% fee difference allowed).
 
-## Example output
-
-Run on the sample data (400 orders, 580 fills, with known problems added on purpose):
+<details>
+<summary><b>Console output example</b></summary>
 
 ```
 P&L difference (real - simulated), USDT, by status:
@@ -54,47 +120,41 @@ TOTAL                 403.0    -8539.32       -416.70    -8125.64        3.01
 
 46 exceptions out of 403 orders
 ```
+</details>
 
-How to read it:
-* **Execution cost** of matched orders: −226 USDT of normal slippage, which is the realistic cost the backtest ignored.
-* **15 orders with high slippage** cost almost as much as all 357 normal orders together, so they are worth checking first.
-* A **wrong fee tier** on 8 orders cost 23.8 USDT in extra fees.
-* Quantity breaks (missing or partial fills, unexpected trades) show up as cash differences **and** as position breaks. Their P&L impact depends on where the position is closed, so they go to an operations follow-up rather than being "booked" as a loss.
+<details>
+<summary><b>Input file format</b></summary>
 
-## Run it
+| File | Columns |
+|---|---|
+| `simulated_trades.csv` | `order_id, timestamp, symbol, side, qty, price, fee` |
+| `exchange_fills.csv` | `order_id, fill_id, timestamp, symbol, side, qty, price, fee` |
 
-```bash
-pip install -r requirements.txt
-python generate_data.py                 # writes sample CSVs to data/
-python main.py --sim data/simulated_trades.csv --fills data/exchange_fills.csv --out report.xlsx
-python -m pytest -q                     # 9 tests
-```
+Most exchange APIs can export these columns directly (for example Binance `myTrades`).
+</details>
 
-Options: `--slippage-bps 10` (threshold), `--fee-tolerance 0.05` (5% relative).
+---
 
-### Input format
+## 🧪 Tests
 
-`simulated_trades.csv`: `order_id, timestamp, symbol, side, qty, price, fee`
-`exchange_fills.csv`: `order_id, fill_id, timestamp, symbol, side, qty, price, fee`
+The data generator adds each type of problem to known orders, so the correct answer is known.
 
-Most exchange APIs can export these columns directly (e.g. Binance `myTrades`).
+| Test | What it checks |
+|---|---|
+| `test_finds_all_problems` (×5) | every added problem is found **and nothing else is flagged** |
+| `test_effects_add_up_to_total` | price + quantity + fee effects = total difference |
+| `test_summary_total` | the summary covers every order |
+| `test_vwap_of_partial_fills` | partial fills are averaged by volume |
+| `test_sell_below_sim_price_is_a_loss` | the sign is correct for SELL orders |
 
-## Tests
-
-The data generator adds each type of problem to known orders. The tests check that:
-* every added problem is found **and nothing else is flagged** (no false positives),
-* the three effects add up exactly to the total difference,
-* partial fills are volume-weighted correctly,
-* sign conventions are right for sells (selling below the simulated price is a loss).
-
-## Stack
-Python · pandas · NumPy · openpyxl · pytest
-
-## Files
+## 📁 Files
 
 ```
 generate_data.py   creates sample data with known problems
 reconcile.py       matching, statuses, P&L split, position breaks
 main.py            command line + Excel report
+make_charts.py     charts for this README
 tests/             pytest tests
 ```
+
+**Stack:** Python · pandas · matplotlib · openpyxl · pytest
